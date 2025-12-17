@@ -1,0 +1,1878 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>Solar System</title>
+  <style>
+    /* =========================
+       Global Layout & Canvas
+       ========================= */
+
+    /* Page layout:
+       - Full screen (100vh)
+       - Center the canvas
+       - Space background image */
+    body {
+      margin: 0;
+      background: url("space.jpg") center center no-repeat fixed;
+      background-size: cover;
+
+      display: flex;
+      justify-content: center;
+      align-items: center;
+
+      height: 100vh;
+      color: #ccc;
+      font-family: sans-serif;
+    }
+
+    /* Canvas styling:
+       - Big canvas size (CSS size)
+       - Transparent background (so space.jpg shows behind)
+       - Small border for visibility */
+    canvas {
+      border: 1px solid #444;
+      width: 2000px;
+      height: 2000px;
+      background: transparent;
+    }
+
+    /* =========================
+       Overlays (HUD / Help)
+       ========================= */
+
+    /* Help box (controls info) shown on top-left */
+    .hint {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+
+      font-size: 14px;
+      background: rgba(0, 0, 0, 0.6);
+      padding: 8px 12px;
+      border-radius: 6px;
+      user-select: none;
+      /* prevent selecting text while dragging */
+    }
+
+    /* Utility class to hide elements (used for help toggle) */
+    .hidden {
+      display: none !important;
+    }
+
+    /* HUD box (realtime values) shown on top-right */
+    #hud {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+
+      background: rgba(0, 0, 0, 0.6);
+      padding: 10px 14px;
+      border-radius: 6px;
+
+      color: #0f0;
+      font-family: monospace;
+      font-size: 13px;
+      line-height: 1.4;
+      user-select: none;
+    }
+  </style>
+</head>
+
+<body>
+  <!-- HUD area: shows current lighting/time/camera mode values -->
+  <div id="hud">Loading HUD...</div>
+
+  <!-- Help overlay: shows controls (toggle visibility with H key) -->
+  <div id="help" class="hint">
+    Left mouse drag: orbit (rotate around point)<br />
+    Right mouse drag: pan (move view X/Y)<br />
+    Mouse wheel: zoom in/out<br />
+    Z / X: zoom in/out (keyboard)<br />
+    - / +: slow down / speed up time<br />
+    P: pause / resume rotation<br />
+    1 / 2: decrease / increase ambient<br />
+    3 / 4: decrease / increase specular<br />
+    5 / 6: decrease / increase diffuse<br />
+    7 / 8 / 9: camera mode (sun / earth / moon)<br />
+    C: cycle earth base colors<br />
+    <b>H: hide/show this help</b><br />
+    <b>R: reset camera view</b>
+  </div>
+
+  <!-- WebGL drawing surface -->
+  <canvas id="myCanvas"></canvas>
+
+  <script>
+    /* ============================================================
+       CONSTANTS
+       ============================================================ */
+
+    // Camera perspective field-of-view in degrees/radians
+    const FOV_DEG = 60;
+    const FOV_RAD = (FOV_DEG * Math.PI) / 180;
+
+    // Mouse control sensitivities
+    const ORBIT_SPEED = 0.003; // how fast yaw/pitch changes while dragging
+    const PAN_FACTOR = 0.5;    // how strong panning is relative to screen pixels
+
+    // Scene configuration: sizes + orbit radii + tilt
+    const CONFIG = {
+      sunScale: 3.3,
+      earthScale: 0.8,
+      moonScale: 0.35,
+      earthOrbitRadius: 6.5,
+      moonOrbitRadius: 1.2,
+      earthTiltDeg: 23.5,
+    };
+
+    // Base radius assumed for the loaded sphere OBJ model
+    // (If the OBJ isn't unit sphere, change this)
+    const BASE_SPHERE_RADIUS = 1.0;
+
+    // Shadow edge softness (bigger => smoother shadow boundary)
+    const SHADOW_SOFTNESS = 0.2;
+
+    /* ============================================================
+       GLOBAL STATE (Single source of truth)
+       ============================================================ */
+
+    // "state" holds everything used across the program (WebGL objects + user settings)
+    const state = {
+
+      gl: null,      // Here we will store the WebGL context (the renderer)
+      canvas: null,  // Here we will store the canvas element
+
+      program: null, // The compiled shader program
+      vao: null,     // Vertex Array Object (geometry vertex data)
+      uniforms: {},  // Global variables (uniforms) sent to the GPU
+      mesh: null,    // Mesh information (number of vertices)
+
+
+      textures: { sun: null, earth: null, moon: null },
+
+      lastTime: null,
+
+      // Camera orbit angles and distance (orbit camera system)
+      camYaw: 0.5,
+      camPitch: 0.3,
+      camDistance: 30.0,
+      minCamDistance: 1.0,
+      maxCamDistance: 60.0,
+
+      // Mouse drag flags + last mouse position
+      isOrbitDragging: false,
+      isPanDragging: false,
+      lastMouseX: 0,
+      lastMouseY: 0,
+
+      // Extra offset for camera target when panning
+      targetOffset: [0.0, 0.0, 0.0],
+
+      // Sun rotation and speed (for nice visual motion)
+      sunRotation: 0.0,
+      sunRotationSpeed: 0.03,
+
+      // Earth orbit (around sun)
+      earthOrbitSpeed: 0.3,
+      earthOrbitAngle: 0.0,
+      earthOrbitRadius: CONFIG.earthOrbitRadius,
+
+      // Moon orbit (around earth)
+      moonOrbitSpeed: 2.0,
+      moonOrbitAngle: 0.0,
+      moonOrbitRadius: CONFIG.moonOrbitRadius,
+
+      // Earth self-rotation (day/night spin)
+      earthSelfRotation: 0.0,
+      earthSelfRotationSpeed: 1.0,
+
+      // Light properties: sun at origin => light at origin
+      lightPos: [0.0, 0.0, 0.0],
+      lightColor: [1.0, 1.0, 1.0],
+
+      // Base tint colors (multiplied with textures)
+      baseColorSun: [1.0, 0.9, 0.3],    // Yellow for the sun
+      baseColorEarth: [0.6, 0.8, 1.0],  // Blue for the Earth
+      baseColorMoon: [0.8, 0.8, 0.8],   // Gray for the moon
+
+      // Earth color mode (toggled with the C key)
+      earthColorMode: 0,
+
+      // Strength of different lighting components
+      ambientStrength: 0.75,   // Ambient (soft) light
+      diffuseStrength: 0.9,    // Diffuse light
+      specularStrength: 0.9,   // Specular (reflection) intensity
+      shininess: 32.0,         // Specular sharpness
+
+      // Animation control
+      timeScale: 1.0,          // Speed of time progression
+      rotationPaused: false,   // Is time paused?
+
+      // Camera mode:
+      // 0 = orbit around sun, 1 = follow earth, 2 = follow moon
+      cameraMode: 0,
+    };
+
+    /* ============================================================
+       SMALL UTILITIES
+       ============================================================ */
+
+    // Clamp a value into a specific min/max range
+    function clamp(value, min, max) {
+      return Math.min(Math.max(value, min), max);
+    }
+
+    // Convert degrees to radians
+    function degToRad(deg) {
+      return (deg * Math.PI) / 180;
+    }
+
+    // Resize the WebGL drawing buffer to match the displayed canvas size (with DPR)
+    // This keeps rendering sharp on high-DPI screens
+    function setCanvasSizeToDisplaySize() {
+      const canvas = state.canvas;
+      const dpr = window.devicePixelRatio || 1;
+
+      const displayWidth = Math.floor(canvas.clientWidth * dpr);
+      const displayHeight = Math.floor(canvas.clientHeight * dpr);
+
+      if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
+        canvas.width = displayWidth;
+        canvas.height = displayHeight;
+        return true;
+      }
+      return false;
+    }
+
+    // Apply lighting strength uniforms (ambient/diffuse/specular)
+    function setUniformsLighting(gl, u) {
+      gl.uniform1f(u.ambientStrength, state.ambientStrength);
+      gl.uniform1f(u.diffuseStrength, state.diffuseStrength);
+      gl.uniform1f(u.specularStrength, state.specularStrength);
+    }
+
+    // Bind a texture to texture unit 0 (TEXTURE0)
+    function bindTexture0(gl, texture) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+    }
+
+    /* ============================================================
+       MATH HELPERS (Mat4)
+       ============================================================ */
+
+    // Create a standard perspective projection matrix
+    function makePerspective(fovDeg, aspect, near, far) {
+      const fovRad = (fovDeg * Math.PI) / 180;
+      const f = 1.0 / Math.tan(fovRad / 2);
+      const rangeInv = 1.0 / (near - far);
+
+      return new Float32Array([
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (near + far) * rangeInv, -1,
+        0, 0, 2 * near * far * rangeInv, 0,
+      ]);
+    }
+
+    // Translation matrix (move object in world space)
+    function makeTranslation(tx, ty, tz) {
+      return new Float32Array([
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        tx, ty, tz, 1,
+      ]);
+    }
+
+    // Uniform scale matrix (same scale in X/Y/Z)
+    function makeScale(s) {
+      return new Float32Array([
+        s, 0, 0, 0,
+        0, s, 0, 0,
+        0, 0, s, 0,
+        0, 0, 0, 1,
+      ]);
+    }
+
+    // Rotation around Y axis (left-right rotation)
+    function makeRotationY(angle) {
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      return new Float32Array([
+        c, 0, s, 0,
+        0, 1, 0, 0,
+        -s, 0, c, 0,
+        0, 0, 0, 1,
+      ]);
+    }
+
+    // Rotation around X axis (up-down tilt rotation)
+    function makeRotationX(angle) {
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      return new Float32Array([
+        1, 0, 0, 0,
+        0, c, s, 0,
+        0, -s, c, 0,
+        0, 0, 0, 1,
+      ]);
+    }
+
+    // Multiply two 4x4 matrices: out = a * b
+    function mulMat4(a, b) {
+      const out = new Float32Array(16);
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 4; col++) {
+          let sum = 0;
+          for (let k = 0; k < 4; k++) {
+            sum += a[row + 4 * k] * b[k + 4 * col];
+          }
+          out[row + 4 * col] = sum;
+        }
+      }
+      return out;
+    }
+
+    // LookAt matrix: creates a camera view matrix from eye -> center with up direction
+    function makeLookAt(eye, center, up) {
+      const ex = eye[0], ey = eye[1], ez = eye[2];
+      const cx = center[0], cy = center[1], cz = center[2];
+      const ux = up[0], uy = up[1], uz = up[2];
+
+      // Z axis = normalized (eye - center)
+      let zx = ex - cx;
+      let zy = ey - cy;
+      let zz = ez - cz;
+      let zlen = Math.hypot(zx, zy, zz);
+      zx /= zlen; zy /= zlen; zz /= zlen;
+
+      // X axis = normalized (up x Z)
+      let xx = uy * zz - uz * zy;
+      let xy = uz * zx - ux * zz;
+      let xz = ux * zy - uy * zx;
+      let xlen = Math.hypot(xx, xy, xz);
+      xx /= xlen; xy /= xlen; xz /= xlen;
+
+      // Y axis = Z x X
+      let yx = zy * xz - zz * xy;
+      let yy = zz * xx - zx * xz;
+      let yz = zx * xy - zy * xx;
+
+      // Build view matrix
+      const out = new Float32Array(16);
+      out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+      out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+      out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+      out[12] = -(xx * ex + xy * ey + xz * ez);
+      out[13] = -(yx * ex + yy * ey + yz * ez);
+      out[14] = -(zx * ex + zy * ey + zz * ez);
+      out[15] = 1;
+      return out;
+    }
+
+    /* ============================================================
+       SHADERS
+       ------------------------------------------------------------
+       This section is responsible for preparing GPU programs.
+       WebGL cannot use JavaScript directly on the GPU, so we must:
+       1) Compile GLSL source code into shaders
+       2) Link vertex + fragment shaders into one GPU program
+       ============================================================ */
+
+    // Creates and compiles a single shader (vertex or fragment)
+    //
+    // Purpose:
+    // - Convert GLSL source code (string) into an executable GPU shader
+    // - Check for compilation errors early
+    //
+    // Why this is important:
+    // - The GPU can only execute compiled shaders
+    // - Any syntax or logic error must be detected here
+    function createShader(gl, type, source) {
+      const shader = gl.createShader(type); // Create an empty shader object on the GPU
+      gl.shaderSource(shader, source);   // Attach the GLSL source code to the shader
+      gl.compileShader(shader);   // Compile the shader so the GPU can execute it
+
+      // Check if compilation was successful
+      // If not, log the error and stop using this shader
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.error("Shader compile error:", gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);  // If everything is OK, return the compiled shader
+        return null;
+      }
+      return shader;
+    }
+
+    // Link vertex + fragment shaders into a WebGL program
+    // Creates a complete GPU program by linking a vertex and fragment shader
+    //
+    // Purpose:
+    // - Combine both shaders into one executable rendering program
+    // - Validate that they work together correctly
+    //
+    // Why this is important:
+    // - WebGL renders using programs, not individual shaders
+    // - The program defines the full graphics pipeline behavior
+
+
+    function createProgram(gl, vsSource, fsSource) {
+      // Compile vertex and fragment shaders separately
+      const vs = createShader(gl, gl.VERTEX_SHADER, vsSource);
+      const fs = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
+
+      const program = gl.createProgram();   // Create an empty program object on the GPU
+      // Attach both shaders to the program
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);   // Link shaders together into a single GPU program
+
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        console.error("Program link error:", gl.getProgramInfoLog(program));
+        gl.deleteProgram(program);
+        return null;
+      }
+
+      // Shaders are no longer needed after linking
+      // The program keeps an internal copy
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      return program;   // Return a ready-to-use GPU program
+
+    }
+
+    /* ============================================================
+       INIT: WEBGL + PROGRAM
+       ------------------------------------------------------------
+       This function initializes the entire GPU rendering pipeline.
+       It is the foundation of the application: without it,
+       nothing can be rendered.
+       ============================================================ */
+
+    function initWebGLAndProgram() {
+
+      /* ----------------------------------------------------------
+         1) Get the canvas element from the HTML
+         ----------------------------------------------------------
+         This canvas is the drawing surface where WebGL will render
+         all pixels (final image shown to the user).
+      ---------------------------------------------------------- */
+      const canvas = document.getElementById("myCanvas");
+
+      /* ----------------------------------------------------------
+         2) Request a WebGL2 rendering context
+         ----------------------------------------------------------
+         - webgl2: required for modern features (VAOs, GLSL ES 3.00)
+         - alpha:true: allows transparent background
+         - antialias:true: smoother edges (if supported by GPU)
+      ---------------------------------------------------------- */
+      const gl = canvas.getContext("webgl2", {
+        alpha: true,
+        antialias: true,
+      });
+
+      /* ----------------------------------------------------------
+         3) Safety check: WebGL2 availability
+         ----------------------------------------------------------
+         If WebGL2 is not supported, rendering is impossible.
+         We stop execution to avoid runtime errors.
+      ---------------------------------------------------------- */
+      if (!gl) {
+        alert("WebGL2 is not supported in this browser.");
+        return;
+      }
+
+      /* ----------------------------------------------------------
+         4) Set initial canvas size
+         ----------------------------------------------------------
+         This defines the initial drawing resolution.
+         Later, this will be updated dynamically using DPR
+         (device pixel ratio) to support high-DPI screens.
+      ---------------------------------------------------------- */
+      canvas.width = canvas.clientWidth;
+      canvas.height = canvas.clientHeight;
+
+      /* ==========================================================
+         VERTEX SHADER
+         ----------------------------------------------------------
+         Responsibilities:
+         - Transform vertex positions from model space to clip space
+         - Pass necessary data (normal, world position, UVs)
+           to the fragment shader
+         ========================================================== */
+      const vsSource = `#version 300 es
+    in vec3 aPos;       // Vertex position in model space
+    in vec3 aNormal;    // Surface normal vector
+    in vec2 aTexCoord;  // Texture coordinates (UV)
+
+    out vec3 vNormal;   // Normal passed to fragment shader
+    out vec3 vFragPos;  // World-space position
+    out vec2 vTexCoord; // UV coordinates
+
+    uniform mat4 projection; // Projection matrix (camera lens)
+    uniform mat4 view;       // View matrix (camera position/orientation)
+    uniform mat4 model;      // Model matrix (object transform)
+
+    void main() {
+      // Convert vertex from model space → world space
+      vec4 worldPos = model * vec4(aPos, 1.0);
+
+      // Convert world space → clip space
+      gl_Position = projection * view * worldPos;
+
+      // Pass data to fragment shader
+      vFragPos = worldPos.xyz;
+      vNormal  = mat3(model) * aNormal;
+      vTexCoord = aTexCoord;
+    }
+  `;
+
+      /* ==========================================================
+         FRAGMENT SHADER
+         ----------------------------------------------------------
+         Responsibilities:
+         - Compute final pixel color
+         - Apply lighting (Phong model)
+         - Handle emissive Sun shading
+         - Simulate soft shadows using sphere occlusion
+         ========================================================== */
+      const fsSource = `#version 300 es
+precision mediump float;
+
+in vec3 vNormal;
+in vec3 vFragPos;
+in vec2 vTexCoord;
+
+out vec4 fragColor;
+
+// Texture & lighting uniforms
+uniform sampler2D uTexture;
+uniform vec3 lightPos;
+uniform vec3 viewPos;
+uniform vec3 lightColor;
+uniform vec3 baseColor;
+
+// Phong lighting parameters
+uniform float ambientStrength;
+uniform float diffuseStrength;
+uniform float specularStrength;
+uniform float shininess;
+
+// Shadow-related uniforms
+uniform vec3 earthCenter;
+uniform float earthRadius;
+uniform vec3 moonCenter;
+uniform float moonRadius;
+uniform float shadowSoftness;
+
+// Object identifier:
+// 0 = Sun, 1 = Earth, 2 = Moon
+uniform int objectId;
+
+/* ----------------------------------------------------------
+   Helper function: soft sphere shadow
+   ----------------------------------------------------------
+   Checks whether a light ray from the Sun to this fragment
+   intersects another sphere (Earth or Moon).
+   Returns a smooth shadow factor between 0 and 1.
+---------------------------------------------------------- */
+float sphereShadowFactor(
+  vec3 fragPos,
+  vec3 sphereCenter,
+  float sphereRadius,
+  float softness
+) {
+  vec3 L0 = lightPos;
+  vec3 toFrag = fragPos - L0;
+  float maxDist = length(toFrag);
+
+  if (maxDist <= 0.0001) return 1.0;
+
+  vec3 d = toFrag / maxDist;
+  vec3 toCenter = sphereCenter - L0;
+  float t = dot(toCenter, d);
+
+  if (t <= 0.0 || t >= maxDist) return 1.0;
+
+  vec3 closest = L0 + d * t;
+  float dist = length(closest - sphereCenter);
+
+  return smoothstep(sphereRadius, sphereRadius + softness, dist);
+}
+
+void main() {
+  vec4 texColor = texture(uTexture, vTexCoord);
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(viewPos - vFragPos);
+
+  /* --------------------------------------------------------
+     SUN SHADING (emissive object)
+     --------------------------------------------------------
+     The Sun does not receive light — it emits light.
+     We skip Phong lighting and use:
+     - base color + texture
+     - rim glow effect for a halo look
+  -------------------------------------------------------- */
+  if (objectId == 0) {
+    vec3 sunBase = baseColor * texColor.rgb;
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+    vec3 sunColor = sunBase * 1.6 + sunBase * rim * 1.2;
+    fragColor = vec4(sunColor, texColor.a);
+    return;
+  }
+
+  /* --------------------------------------------------------
+     PHONG LIGHTING (Earth & Moon)
+     --------------------------------------------------------
+     ambient + diffuse + specular
+  -------------------------------------------------------- */
+  vec3 L = normalize(lightPos - vFragPos);
+  vec3 R = reflect(-L, N);
+
+  float diff = max(dot(N, L), 0.0);
+  float spec = diff > 0.0
+    ? pow(max(dot(R, V), 0.0), shininess)
+    : 0.0;
+
+  vec3 ambient  = ambientStrength  * lightColor;
+  vec3 diffuse  = diffuseStrength  * diff * lightColor;
+  vec3 specular = specularStrength * spec * lightColor;
+
+  /* --------------------------------------------------------
+     Shadow interaction
+     --------------------------------------------------------
+     Earth can shadow the Moon
+     Moon can shadow the Earth
+  -------------------------------------------------------- */
+  float shadowFactor = 1.0;
+  if (objectId == 2) {
+    shadowFactor = sphereShadowFactor(
+      vFragPos, earthCenter, earthRadius, shadowSoftness
+    );
+  } else if (objectId == 1) {
+    shadowFactor = sphereShadowFactor(
+      vFragPos, moonCenter, moonRadius, shadowSoftness
+    );
+  }
+
+  diffuse  *= shadowFactor;
+  specular *= shadowFactor;
+
+  vec3 lighting = ambient + diffuse + specular;
+  vec3 finalColor = lighting * baseColor * texColor.rgb;
+
+  fragColor = vec4(finalColor, texColor.a);
+}
+`;
+
+      /* ----------------------------------------------------------
+         5) Compile + link shaders into a GPU program
+         ----------------------------------------------------------
+         This creates the executable program that runs on the GPU.
+      ---------------------------------------------------------- */
+      const program = createProgram(gl, vsSource, fsSource);
+      gl.useProgram(program);
+
+      /* ----------------------------------------------------------
+         6) Enable important WebGL states
+         ----------------------------------------------------------
+         - DEPTH_TEST: correct depth ordering
+         - CULL_FACE: discard back-facing triangles (performance)
+      ---------------------------------------------------------- */
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+
+      /* ----------------------------------------------------------
+         7) Store WebGL references in global state
+         ----------------------------------------------------------
+         These are reused across the entire application.
+      ---------------------------------------------------------- */
+      state.gl = gl;
+      state.canvas = canvas;
+      state.program = program;
+    }
+
+    /* ============================================================
+       UNIFORMS + PROJECTION
+       ------------------------------------------------------------
+       This function initializes all uniform variables used
+       by the shaders and sets the initial projection matrix.
+       
+       Uniforms are global variables shared between:
+       - CPU side (JavaScript)
+       - GPU side (Vertex & Fragment Shaders)
+    
+       We retrieve their locations once for performance reasons
+       and reuse them during rendering.
+       ============================================================ */
+    function initUniformsAndProjection() {
+      // WebGL rendering context
+      const gl = state.gl;
+
+      // Compiled and linked shader program
+      const program = state.program;
+
+      // Canvas element (used to compute aspect ratio)
+      const canvas = state.canvas;
+
+      // Shortcut reference to the uniforms storage object
+      const u = state.uniforms;
+
+      /* ------------------------------------------------------------
+         TRANSFORMATION MATRICES
+         ------------------------------------------------------------
+         These matrices control how vertices are transformed:
+         - projection: 3D -> 2D perspective projection
+         - view: camera position and orientation
+         - model: object position, rotation, and scale
+      ------------------------------------------------------------ */
+      u.projection = gl.getUniformLocation(program, "projection");
+      u.view = gl.getUniformLocation(program, "view");
+      u.model = gl.getUniformLocation(program, "model");
+
+      /* ------------------------------------------------------------
+         LIGHTING & VIEW UNIFORMS
+         ------------------------------------------------------------
+         These uniforms control lighting calculations in the
+         fragment shader (Phong lighting model).
+      ------------------------------------------------------------ */
+      u.lightPos = gl.getUniformLocation(program, "lightPos");   // Light source position (sun)
+      u.viewPos = gl.getUniformLocation(program, "viewPos");    // Camera position
+      u.lightColor = gl.getUniformLocation(program, "lightColor"); // Light color
+      u.baseColor = gl.getUniformLocation(program, "baseColor");  // Object base tint
+
+      /* ------------------------------------------------------------
+         LIGHTING PARAMETERS
+         ------------------------------------------------------------
+         Control the strength of each lighting component:
+         - Ambient: constant base light
+         - Diffuse: light based on surface angle
+         - Specular: shiny highlights
+      ------------------------------------------------------------ */
+      u.ambientStrength = gl.getUniformLocation(program, "ambientStrength");
+      u.diffuseStrength = gl.getUniformLocation(program, "diffuseStrength");
+      u.specularStrength = gl.getUniformLocation(program, "specularStrength");
+      u.shininess = gl.getUniformLocation(program, "shininess");
+
+      /* ------------------------------------------------------------
+         TEXTURE SAMPLER
+         ------------------------------------------------------------
+         uTexture tells the shader which texture unit to sample from.
+      ------------------------------------------------------------ */
+      u.uTexture = gl.getUniformLocation(program, "uTexture");
+
+      /* ------------------------------------------------------------
+         SHADOW-RELATED UNIFORMS
+         ------------------------------------------------------------
+         Used to simulate soft shadows by treating Earth and Moon
+         as shadow-casting spheres.
+      ------------------------------------------------------------ */
+      u.earthCenter = gl.getUniformLocation(program, "earthCenter");   // Earth position
+      u.earthRadius = gl.getUniformLocation(program, "earthRadius");   // Earth radius
+      u.moonCenter = gl.getUniformLocation(program, "moonCenter");    // Moon position
+      u.moonRadius = gl.getUniformLocation(program, "moonRadius");    // Moon radius
+      u.shadowSoftness = gl.getUniformLocation(program, "shadowSoftness"); // Shadow edge softness
+
+      // Identifies which object is currently rendered:
+      // 0 = Sun, 1 = Earth, 2 = Moon
+      u.objectId = gl.getUniformLocation(program, "objectId");
+
+      /* ------------------------------------------------------------
+         PROJECTION MATRIX SETUP
+         ------------------------------------------------------------
+         Creates a perspective projection matrix based on:
+         - Field of view
+         - Canvas aspect ratio
+         - Near and far clipping planes
+      ------------------------------------------------------------ */
+      const aspect = canvas.width / canvas.height;
+      const projection = makePerspective(FOV_DEG, aspect, 0.1, 100.0);
+
+      // Upload projection matrix to the GPU
+      gl.uniformMatrix4fv(u.projection, false, projection);
+
+      /* ------------------------------------------------------------
+         CONSTANT UNIFORMS (SET ONCE)
+         ------------------------------------------------------------
+         These values rarely change, so we set them only once
+         during initialization.
+      ------------------------------------------------------------ */
+      gl.uniform3fv(u.lightPos, state.lightPos);       // Sun position
+      gl.uniform3fv(u.lightColor, state.lightColor);   // White light
+      gl.uniform1f(u.shininess, state.shininess);      // Specular sharpness
+      gl.uniform1f(u.shadowSoftness, SHADOW_SOFTNESS); // Soft shadow transition
+
+      /* ------------------------------------------------------------
+         TEXTURE UNIT BINDING
+         ------------------------------------------------------------
+         Tell the shader that uTexture should sample from
+         texture unit 0 (TEXTURE0).
+      ------------------------------------------------------------ */
+      gl.uniform1i(u.uTexture, 0);
+    }
+
+    /* ============================================================
+       TEXTURES
+       ------------------------------------------------------------
+       This function initializes all textures used in the scene
+       (Sun, Earth, Moon).
+    
+       It first creates small placeholder textures so objects
+       are visible immediately, then asynchronously replaces
+       them with real image textures once loaded.
+       ============================================================ */
+    function initTextures() {
+      // WebGL rendering context
+      const gl = state.gl;
+
+      /* ------------------------------------------------------------
+         PLACEHOLDER TEXTURE CREATION
+         ------------------------------------------------------------
+         Creates a simple 1x1 texture with a solid color.
+         This prevents rendering issues while the real image
+         is still loading asynchronously.
+      ------------------------------------------------------------ */
+      function createPlaceholderTexture(r, g, b) {
+        // Create a new WebGL texture object
+        const tex = gl.createTexture();
+
+        // Bind it to TEXTURE_2D target
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+
+        // Create a single RGBA pixel (1x1)
+        const pixel = new Uint8Array([r, g, b, 255]);
+
+        // Upload the pixel to the GPU as a texture
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,                 // mipmap level
+          gl.RGBA,           // internal format
+          1, 1,              // width, height
+          0,                 // border (must be 0)
+          gl.RGBA,           // source format
+          gl.UNSIGNED_BYTE,  // source type
+          pixel
+        );
+
+        /* --------------------------------------------------------
+           TEXTURE PARAMETERS
+           --------------------------------------------------------
+           - MIN_FILTER uses mipmaps for smoother scaling
+           - MAG_FILTER uses linear filtering
+           - CLAMP_TO_EDGE avoids visible seams on sphere edges
+        -------------------------------------------------------- */
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+        return tex;
+      }
+
+      /* ------------------------------------------------------------
+         CREATE PLACEHOLDER TEXTURES
+         ------------------------------------------------------------
+         These colors roughly represent the objects and are visible
+         immediately before real images load.
+      ------------------------------------------------------------ */
+      const sunTex = createPlaceholderTexture(255, 220, 100); // yellow-ish sun
+      const earthTex = createPlaceholderTexture(100, 140, 255); // blue-ish earth
+      const moonTex = createPlaceholderTexture(200, 200, 200); // gray moon
+
+      // Store textures in global state
+      state.textures.sun = sunTex;
+      state.textures.earth = earthTex;
+      state.textures.moon = moonTex;
+
+      /* ------------------------------------------------------------
+         LOAD REAL TEXTURE IMAGES
+         ------------------------------------------------------------
+         Loads an image asynchronously and uploads it to the GPU
+         once the image is fully loaded.
+      ------------------------------------------------------------ */
+      function loadTextureImage(src, targetTex) {
+        const img = new Image();
+        img.src = src;
+
+        img.onload = () => {
+          // Bind the existing texture
+          gl.bindTexture(gl.TEXTURE_2D, targetTex);
+
+          // Upload image data to GPU
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            img
+          );
+
+          // Generate mipmaps for proper minification
+          gl.generateMipmap(gl.TEXTURE_2D);
+        };
+      }
+
+      /* ------------------------------------------------------------
+         LOAD ACTUAL TEXTURE FILES
+         ------------------------------------------------------------
+         These image files must be located in the same folder
+         as the HTML file.
+      ------------------------------------------------------------ */
+      loadTextureImage("sun.jpg", sunTex);
+      loadTextureImage("earth.jpg", earthTex);
+      loadTextureImage("moon.jpg", moonTex);
+    }
+
+    /* ============================================================
+       OBJ PARSER + MESH LOADING
+       ------------------------------------------------------------
+       This section does two main jobs:
+       1) parseOBJ(text): reads an .obj file (text format) and converts it
+          into a flat Float32Array of vertices in an interleaved layout.
+       2) loadSphereMesh(url): loads the OBJ file from disk/server, uploads
+          the vertex data to the GPU, and creates a VAO so rendering becomes
+          fast and simple (bind VAO -> draw).
+       ============================================================ */
+
+
+    /* ------------------------------------------------------------
+       parseOBJ(text)
+       ------------------------------------------------------------
+       Very simple OBJ parser supporting:
+       - v  : vertex position
+       - vn : vertex normal
+       - vt : texture coordinate (UV)
+       - f  : face definitions
+    
+       Output format (interleaved per vertex):
+       [pos.x, pos.y, pos.z, normal.x, normal.y, normal.z, uv.u, uv.v]
+    
+       Why interleaved?
+       - It matches how the GPU likes to fetch attributes efficiently.
+       - One buffer holds everything needed for each vertex.
+    ------------------------------------------------------------ */
+    function parseOBJ(text) {
+      // Temporary arrays that store raw OBJ data (indexed)
+      const positions = []; // from "v"
+      const normals = [];   // from "vn"
+      const texcoords = []; // from "vt"
+
+      // Final output array (flattened triangles)
+      const vertices = [];
+
+      // OBJ is a text file => parse line by line
+      const lines = text.split("\n");
+      for (let line of lines) {
+        line = line.trim();
+
+        // Skip empty lines and comments
+        if (!line || line.startsWith("#")) continue;
+
+        // Split by whitespace: keyword + values
+        const parts = line.split(/\s+/);
+        const kw = parts[0]; // the OBJ keyword (v / vn / vt / f / ...)
+
+        switch (kw) {
+          case "v":
+            // Vertex position: v x y z
+            // "+" converts string to number quickly
+            positions.push([+parts[1], +parts[2], +parts[3]]);
+            break;
+
+          case "vn":
+            // Vertex normal: vn nx ny nz
+            normals.push([+parts[1], +parts[2], +parts[3]]);
+            break;
+
+          case "vt":
+            // Texture coordinate: vt u v
+            // Some OBJ files might omit v => default to 0
+            texcoords.push([+parts[1], parts[2] ? +parts[2] : 0]);
+            break;
+
+          case "f": {
+            /* --------------------------------------------------------
+               Face parsing:
+               OBJ faces look like:  f v/t/n  v/t/n  v/t/n ...
+               Example:              f 1/2/3  4/5/6  7/8/9
+    
+               OBJ indices are 1-based => convert to 0-based
+            -------------------------------------------------------- */
+            const face = parts.slice(1).map((t) => {
+              const [vIdx, tIdx, nIdx] = t.split("/");
+              return {
+                v: parseInt(vIdx) - 1,               // position index
+                t: tIdx ? parseInt(tIdx) - 1 : null, // texcoord index (optional)
+                n: nIdx ? parseInt(nIdx) - 1 : null, // normal index (optional)
+              };
+            });
+
+            /* --------------------------------------------------------
+               pushV(idx)
+               --------------------------------------------------------
+               Takes one face index object and appends one fully
+               interleaved vertex into "vertices".
+    
+               Robust defaults:
+               - if normal is missing => use [0,0,1]
+               - if texcoord missing => use [0,0]
+            -------------------------------------------------------- */
+            const pushV = (idx) => {
+              const p = positions[idx.v];
+              const n = idx.n != null && normals[idx.n] ? normals[idx.n] : [0, 0, 1];
+              const tc = idx.t != null && texcoords[idx.t] ? texcoords[idx.t] : [0, 0];
+
+              // Interleaved vertex: position(3) + normal(3) + uv(2)
+              vertices.push(p[0], p[1], p[2], n[0], n[1], n[2], tc[0], tc[1]);
+            };
+
+            /* --------------------------------------------------------
+               Triangulation (fan method)
+               --------------------------------------------------------
+               OBJ faces can have more than 3 vertices (quads, n-gons).
+               WebGL draws triangles, so we convert:
+    
+               face[0], face[1], face[2]
+               face[0], face[2], face[3]
+               face[0], face[3], face[4] ...
+               
+               Works correctly for convex polygons.
+            -------------------------------------------------------- */
+            for (let i = 1; i < face.length - 1; i++) {
+              pushV(face[0]);
+              pushV(face[i]);
+              pushV(face[i + 1]);
+            }
+            break;
+          }
+
+          default:
+            // Ignore other OBJ keywords (o, s, usemtl, mtllib, etc.)
+            break;
+        }
+      }
+
+      // Convert to typed array (Float32Array) so it can be uploaded to the GPU
+      return new Float32Array(vertices);
+    }
+
+
+    /* ------------------------------------------------------------
+       loadSphereMesh(url)
+       ------------------------------------------------------------
+       Loads the OBJ file from a URL, parses it, uploads it to the GPU,
+       and creates a VAO to store:
+       - which buffer contains the vertex data
+       - how attributes are laid out (position/normal/uv)
+    
+       Result stored in global state:
+       - state.mesh.vertexCount
+       - state.vao
+    ------------------------------------------------------------ */
+    async function loadSphereMesh(url) {
+      const gl = state.gl;
+      const program = state.program;
+
+      // Fetch the OBJ file (must be accessible by the browser/server)
+      const res = await fetch(url);
+      if (!res.ok) {
+        console.error("Failed to load OBJ:", url);
+        return;
+      }
+
+      // Read the OBJ file as raw text
+      const text = await res.text();
+
+      // Parse it into a flat Float32Array suitable for WebGL buffers
+      const vertices = parseOBJ(text);
+
+      /* --------------------------------------------------------
+         Create a GPU buffer and upload the vertex data once.
+         STATIC_DRAW => data doesn't change after upload.
+      -------------------------------------------------------- */
+      const vertexBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+      // Interleaved layout: 8 floats per vertex => 8 * 4 bytes per float
+      const stride = 8 * 4;
+
+      // Look up attribute locations from the shader program
+      const posLoc = gl.getAttribLocation(program, "aPos");
+      const normalLoc = gl.getAttribLocation(program, "aNormal");
+      const texLoc = gl.getAttribLocation(program, "aTexCoord");
+
+      /* --------------------------------------------------------
+         VAO (Vertex Array Object)
+         --------------------------------------------------------
+         VAO remembers:
+         - which VBO is bound
+         - how to read attributes from it (pointers)
+    
+         This makes drawing faster:
+         - later you only do: gl.bindVertexArray(vao); gl.drawArrays(...)
+      -------------------------------------------------------- */
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+
+      // Bind the vertex buffer so attribute pointers refer to it
+      gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+
+      // aPos: 3 floats starting at offset 0
+      gl.enableVertexAttribArray(posLoc);
+      gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, stride, 0);
+
+      // aNormal: 3 floats starting after position (3 floats => 12 bytes)
+      gl.enableVertexAttribArray(normalLoc);
+      gl.vertexAttribPointer(normalLoc, 3, gl.FLOAT, false, stride, 3 * 4);
+
+      // aTexCoord: 2 floats starting after position+normal (6 floats => 24 bytes)
+      gl.enableVertexAttribArray(texLoc);
+      gl.vertexAttribPointer(texLoc, 2, gl.FLOAT, false, stride, 6 * 4);
+
+      // Unbind VAO to avoid accidental modifications later
+      gl.bindVertexArray(null);
+
+      // Store mesh info for rendering (vertexCount = number of vertices)
+      state.mesh = { vertexCount: vertices.length / 8 };
+      state.vao = vao;
+    }
+
+    /* ============================================================
+       CAMERA RESET
+       ============================================================ */
+
+    // Restore camera to default position/orientation (used by 'R' key)
+    function resetCameraToDefault() {
+      state.camYaw = 0.5;
+      state.camPitch = 0.3;
+      state.camDistance = 30.0;
+      state.targetOffset = [0.0, 0.0, 0.0];
+      state.cameraMode = 0;
+    }
+
+    /* ============================================================
+       INPUT
+       ============================================================ */
+
+    // Setup all mouse + keyboard controls
+    function initInput() {
+      const canvas = state.canvas;
+
+      // Prevent right-click menu so right mouse can be used for panning
+      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      // Mouse down: decide if orbit drag (left) or pan drag (right)
+      canvas.addEventListener("mousedown", (e) => {
+        state.lastMouseX = e.clientX;
+        state.lastMouseY = e.clientY;
+
+        if (e.button === 0) state.isOrbitDragging = true;
+        else if (e.button === 2) state.isPanDragging = true;
+      });
+
+      // Mouse up: stop dragging
+      window.addEventListener("mouseup", () => {
+        state.isOrbitDragging = false;
+        state.isPanDragging = false;
+      });
+
+      // Mouse move: apply orbit or pan movement depending on active drag mode
+      window.addEventListener("mousemove", (e) => {
+        const dx = e.clientX - state.lastMouseX;
+        const dy = e.clientY - state.lastMouseY;
+
+        state.lastMouseX = e.clientX;
+        state.lastMouseY = e.clientY;
+
+        // Orbit mode: change yaw/pitch
+        if (state.isOrbitDragging) {
+          state.camYaw -= dx * ORBIT_SPEED;
+          state.camPitch += dy * ORBIT_SPEED;
+
+          // Clamp pitch to avoid flipping the camera
+          const limit = Math.PI / 2 - 0.05;
+          state.camPitch = clamp(state.camPitch, -limit, limit);
+          return;
+        }
+
+        // Pan mode: move the target point in camera plane
+        if (state.isPanDragging) {
+          // Convert pixels to world distance based on camera distance and FOV
+          const worldPerPixel =
+            (state.camDistance * Math.tan(FOV_RAD / 2) * 2) / canvas.clientHeight * PAN_FACTOR;
+
+          const moveRight = -dx * worldPerPixel;
+          const moveUp = dy * worldPerPixel;
+
+          // Camera forward direction based on yaw/pitch
+          const fx = Math.cos(state.camPitch) * Math.sin(state.camYaw);
+          const fy = Math.sin(state.camPitch);
+          const fz = Math.cos(state.camPitch) * Math.cos(state.camYaw);
+
+          // Forward vector (normalized)
+          let fwd = [-fx, -fy, -fz];
+          let flen = Math.hypot(fwd[0], fwd[1], fwd[2]);
+          fwd[0] /= flen; fwd[1] /= flen; fwd[2] /= flen;
+
+          // Right vector = forward x worldUp
+          const upWorld = [0, 1, 0];
+          let rx = fwd[1] * upWorld[2] - fwd[2] * upWorld[1];
+          let ry = fwd[2] * upWorld[0] - fwd[0] * upWorld[2];
+          let rz = fwd[0] * upWorld[1] - fwd[1] * upWorld[0];
+          let rlen = Math.hypot(rx, ry, rz);
+          rx /= rlen; ry /= rlen; rz /= rlen;
+
+          // Up vector in camera plane = right x forward
+          let ux = ry * fwd[2] - rz * fwd[1];
+          let uy = rz * fwd[0] - rx * fwd[2];
+          let uz = rx * fwd[1] - ry * fwd[0];
+
+          // Apply movement to target offset
+          state.targetOffset[0] += rx * moveRight + ux * moveUp;
+          state.targetOffset[1] += ry * moveRight + uy * moveUp;
+          state.targetOffset[2] += rz * moveRight + uz * moveUp;
+        }
+      });
+
+      // Mouse wheel: zoom in/out by changing camera distance
+      canvas.addEventListener(
+        "wheel",
+        (e) => {
+          e.preventDefault();
+          state.camDistance = clamp(
+            state.camDistance + e.deltaY * 0.01,
+            state.minCamDistance,
+            state.maxCamDistance
+          );
+        },
+        { passive: false }
+      );
+
+      // Keyboard controls: lighting, time scale, pause, camera mode, etc.
+      window.addEventListener("keydown", (e) => {
+        switch (e.key) {
+          case "1":
+            state.ambientStrength = clamp(state.ambientStrength - 0.05, 0.0, 1.0);
+            break;
+          case "2":
+            state.ambientStrength = clamp(state.ambientStrength + 0.05, 0.0, 1.0);
+            break;
+
+          case "3":
+            state.specularStrength = clamp(state.specularStrength - 0.1, 0.0, 2.0);
+            break;
+          case "4":
+            state.specularStrength = clamp(state.specularStrength + 0.1, 0.0, 2.0);
+            break;
+
+          case "5":
+            state.diffuseStrength = clamp(state.diffuseStrength - 0.1, 0.0, 2.0);
+            break;
+          case "6":
+            state.diffuseStrength = clamp(state.diffuseStrength + 0.1, 0.0, 2.0);
+            break;
+
+          // Camera follow modes
+          case "7": state.cameraMode = 0; break;
+          case "8": state.cameraMode = 1; break;
+          case "9": state.cameraMode = 2; break;
+
+          // Reset camera
+          case "r":
+          case "R":
+            resetCameraToDefault();
+            break;
+
+          // Cycle earth tint color mode
+          case "c":
+          case "C":
+            state.earthColorMode = (state.earthColorMode + 1) % 3;
+            break;
+
+          // Keyboard zoom
+          case "z":
+          case "Z":
+            state.camDistance = clamp(state.camDistance - 0.5, state.minCamDistance, state.maxCamDistance);
+            break;
+
+          case "x":
+          case "X":
+            state.camDistance = clamp(state.camDistance + 0.5, state.minCamDistance, state.maxCamDistance);
+            break;
+
+          // Pause/resume rotation
+          case "p":
+          case "P":
+            state.rotationPaused = !state.rotationPaused;
+            break;
+
+          // Time speed control
+          case "-":
+            state.timeScale = clamp(state.timeScale - 0.1, 0.1, 5.0);
+            break;
+          case "+":
+            state.timeScale = clamp(state.timeScale + 0.1, 0.1, 5.0);
+            break;
+
+          // Toggle help box visibility
+          case "h":
+          case "H":
+            document.getElementById("help").classList.toggle("hidden");
+            break;
+
+          default:
+            break;
+        }
+      });
+    }
+
+    /* ============================================================
+       VIEWPORT / PROJECTION UPDATE
+       ============================================================ */
+
+    // Updates the viewport and projection when the canvas size changes
+    function updateViewport() {
+      const gl = state.gl;
+      const canvas = state.canvas;
+
+      // Resize canvas drawing buffer if needed (handles DPR / resizing)
+      const resized = setCanvasSizeToDisplaySize();
+
+      // Tell WebGL the area it should render to
+      gl.viewport(0, 0, canvas.width, canvas.height);
+
+      // Recalculate projection only if aspect ratio changed
+      if (resized) {
+        // New aspect ratio based on updated canvas size
+        const aspect = canvas.width / canvas.height;
+        // Rebuild perspective projection matrix
+        const projection = makePerspective(FOV_DEG, aspect, 0.1, 100.0);
+        // Ensure the correct shader program is active
+        gl.useProgram(state.program);
+        // Upload the updated projection matrix to the GPU
+        gl.uniformMatrix4fv(state.uniforms.projection, false, projection);
+      }
+    }
+
+
+    /* ============================================================
+       HUD
+       ============================================================ */
+
+    // Update on-screen HUD with current values (lighting/time/camera state)
+    function updateHUD() {
+      const cameraModes = ["Sun Orbit", "Follow Earth", "Follow Moon"];
+      document.getElementById("hud").innerHTML = `
+        <b>HUD</b><br>
+        Ambient: ${state.ambientStrength.toFixed(2)}<br>
+        Diffuse: ${state.diffuseStrength.toFixed(2)}<br>
+        Specular: ${state.specularStrength.toFixed(2)}<br>
+        Time Scale: ${state.timeScale.toFixed(2)}<br>
+        Camera Mode: ${cameraModes[state.cameraMode]}<br>
+        Rotation: ${state.rotationPaused ? "Paused" : "Running"}<br>
+        Shadow Softness: ${SHADOW_SOFTNESS.toFixed(2)}<br>
+      `;
+    }
+
+    /* ============================================================
+     CAMERA / WORLD COMPUTATIONS
+     ------------------------------------------------------------
+     This section is responsible for:
+     1) Computing planet positions (Earth around Sun, Moon around Earth)
+     2) Computing the camera target (center) depending on the chosen mode
+     3) Converting camera orbit parameters (yaw/pitch/distance) into an eye position
+     4) Advancing animation time (angles) in a frame-rate independent way
+     ============================================================ */
+
+    // Compute Earth position (orbit around sun) and Moon position (orbit around earth)
+    function getEarthMoonPositions() {
+      /* ----------------------------------------------------------
+         Earth orbit around the Sun (simple circular orbit)
+         ----------------------------------------------------------
+         We model the orbit in the XZ plane:
+         - X = R * cos(angle)
+         - Z = R * sin(angle)
+         - Y = 0 because we keep the orbit flat in this demo
+      ---------------------------------------------------------- */
+      const ex = state.earthOrbitRadius * Math.cos(state.earthOrbitAngle);
+      const ez = state.earthOrbitRadius * Math.sin(state.earthOrbitAngle);
+      const ey = 0.0;
+
+      /* ----------------------------------------------------------
+         Moon orbit around the Earth (also circular orbit)
+         ----------------------------------------------------------
+         The Moon position is computed relative to Earth:
+         - Start at Earth's position (ex,ey,ez)
+         - Add a second orbit offset using moonOrbitRadius + moonOrbitAngle
+      ---------------------------------------------------------- */
+      const mx = ex + state.moonOrbitRadius * Math.cos(state.moonOrbitAngle);
+      const mz = ez + state.moonOrbitRadius * Math.sin(state.moonOrbitAngle);
+      const my = 0.0;
+
+      /* ----------------------------------------------------------
+         Return all positions in one object for convenience
+         (easy to destructure later in the render loop)
+      ---------------------------------------------------------- */
+      return { ex, ey, ez, mx, my, mz };
+    }
+
+    // Decide camera center depending on cameraMode (sun/earth/moon) + panning offset
+    function getCameraCenter(ex, ey, ez, mx, my, mz) {
+      /* ----------------------------------------------------------
+         baseCenter is the main point the camera looks at (target)
+         ----------------------------------------------------------
+         cameraMode:
+         0 -> Sun orbit (center stays at origin)
+         1 -> Follow Earth (center becomes Earth's position)
+         2 -> Follow Moon  (center becomes Moon's position)
+      ---------------------------------------------------------- */
+      let baseCenter = [0.0, 0.0, 0.0];
+      if (state.cameraMode === 1) baseCenter = [ex, ey, ez];
+      else if (state.cameraMode === 2) baseCenter = [mx, my, mz];
+
+      /* ----------------------------------------------------------
+         Add panning offset (targetOffset)
+         ----------------------------------------------------------
+         Panning does NOT move the camera directly:
+         - It shifts the *target point* the camera orbits around.
+         - This feels like moving the view left/right/up/down.
+      ---------------------------------------------------------- */
+      return [
+        baseCenter[0] + state.targetOffset[0],
+        baseCenter[1] + state.targetOffset[1],
+        baseCenter[2] + state.targetOffset[2],
+      ];
+    }
+
+    // Convert orbit angles + distance into an eye position around the center
+    function getEyeFromOrbit(center) {
+      /* ----------------------------------------------------------
+         Orbit camera model (spherical coordinates)
+         ----------------------------------------------------------
+         We store camera position using:
+         - yaw   : rotation around Y axis (left/right)
+         - pitch : up/down tilt
+         - r     : distance from the target center
+    
+         Then we convert to Cartesian (x,y,z).
+      ---------------------------------------------------------- */
+      const r = state.camDistance;
+      const pitch = state.camPitch;
+      const yaw = state.camYaw;
+
+      /* ----------------------------------------------------------
+         Eye position formula
+         ----------------------------------------------------------
+         - X depends on sin(yaw)
+         - Z depends on cos(yaw)
+         - Y depends on sin(pitch)
+    
+         Note: cos(pitch) scales horizontal movement so that
+         at steep pitch angles the camera doesn't move too far in XZ.
+      ---------------------------------------------------------- */
+      return [
+        center[0] + r * Math.cos(pitch) * Math.sin(yaw),
+        center[1] + r * Math.sin(pitch),
+        center[2] + r * Math.cos(pitch) * Math.cos(yaw),
+      ];
+    }
+
+    // Update animation time and angles using dt (seconds) and timeScale
+    function updateTime(timestamp) {
+      /* ----------------------------------------------------------
+         Frame-rate independent animation
+         ----------------------------------------------------------
+         requestAnimationFrame gives a timestamp in milliseconds.
+         We compute dt = time difference between frames in seconds.
+      ---------------------------------------------------------- */
+      if (state.lastTime === null) state.lastTime = timestamp;
+      const dt = (timestamp - state.lastTime) * 0.001; // ms -> seconds
+      state.lastTime = timestamp;
+
+      /* ----------------------------------------------------------
+         Pause logic
+         ----------------------------------------------------------
+         If paused, we still update lastTime, but we do NOT advance
+         orbit/rotation angles. This freezes motion cleanly.
+      ---------------------------------------------------------- */
+      if (!state.rotationPaused) {
+        /* --------------------------------------------------------
+           timeScale
+           --------------------------------------------------------
+           Allows speeding up or slowing down the entire simulation:
+           scaledDt = dt * timeScale
+        -------------------------------------------------------- */
+        const scaledDt = dt * state.timeScale;
+
+        /* --------------------------------------------------------
+           Update angles based on their speeds
+           --------------------------------------------------------
+           Each angle is increased by (time step * speed).
+           This makes motion smooth and consistent.
+        -------------------------------------------------------- */
+        state.earthOrbitAngle += scaledDt * state.earthOrbitSpeed;
+        state.moonOrbitAngle += scaledDt * state.moonOrbitSpeed;
+        state.earthSelfRotation += scaledDt * state.earthSelfRotationSpeed;
+        state.sunRotation += scaledDt * state.sunRotationSpeed;
+      }
+    }
+
+    /* ============================================================
+       RENDER HELPERS
+       ------------------------------------------------------------
+       This section contains helper functions that:
+       1) Send shared uniform data to the GPU every frame
+       2) Centralize logic that is reused during rendering
+       3) Keep the draw loop clean and readable
+       ============================================================ */
+
+    // Set uniforms that are shared each frame (view matrix, view position, shadow data)
+    function setSharedFrameUniforms(gl, u, view, eye, ex, ey, ez, mx, my, mz) {
+      /* ----------------------------------------------------------
+         View matrix
+         ----------------------------------------------------------
+         The view matrix transforms world-space coordinates
+         into camera-space coordinates.
+         It represents where the camera is and what it looks at.
+      ---------------------------------------------------------- */
+      gl.uniformMatrix4fv(u.view, false, view);
+
+      /* ----------------------------------------------------------
+         Camera (eye) position
+         ----------------------------------------------------------
+         Required for lighting calculations in the fragment shader:
+         - Used to compute the view vector (V)
+         - Needed for specular highlights
+      ---------------------------------------------------------- */
+      gl.uniform3fv(u.viewPos, eye);
+
+      /* ----------------------------------------------------------
+         Light position
+         ----------------------------------------------------------
+         In this project, the Sun is the light source.
+         The light position is usually at the Sun's center.
+      ---------------------------------------------------------- */
+      gl.uniform3fv(u.lightPos, state.lightPos);
+
+      /* ----------------------------------------------------------
+         Shadow occluder data (Earth & Moon)
+         ----------------------------------------------------------
+         These uniforms are used in the fragment shader to:
+         - Check if Earth blocks light from reaching the Moon
+         - Check if Moon blocks light from reaching the Earth
+         This creates simple but effective soft shadow effects.
+      ---------------------------------------------------------- */
+
+      // World-space center of the Earth sphere
+      gl.uniform3fv(u.earthCenter, new Float32Array([ex, ey, ez]));
+
+      // World-space center of the Moon sphere
+      gl.uniform3fv(u.moonCenter, new Float32Array([mx, my, mz]));
+
+      /* ----------------------------------------------------------
+         Shadow sphere radii
+         ----------------------------------------------------------
+         The actual radius is:
+           base sphere radius * object scale
+         This keeps shadow size consistent with the rendered geometry.
+      ---------------------------------------------------------- */
+      gl.uniform1f(u.earthRadius, BASE_SPHERE_RADIUS * CONFIG.earthScale);
+      gl.uniform1f(u.moonRadius, BASE_SPHERE_RADIUS * CONFIG.moonScale);
+    }
+
+    // Earth color modes (base tint only; texture still applies)
+    function getEarthColor() {
+      /* ----------------------------------------------------------
+         Base color (tint) selection for Earth
+         ----------------------------------------------------------
+         The baseColor is multiplied with the texture color
+         in the fragment shader.
+         This allows visual variation without changing textures.
+      ---------------------------------------------------------- */
+
+      // Default Earth color (bluish)
+      let earthColor = state.baseColorEarth.slice();
+
+      // Mode 1: greener Earth (vegetation emphasis)
+      if (state.earthColorMode === 1) earthColor = [0.3, 0.9, 0.3];
+
+      // Mode 2: grayscale Earth (debug / stylistic mode)
+      else if (state.earthColorMode === 2) earthColor = [0.9, 0.9, 0.9];
+
+      return earthColor;
+    }
+
+    /* ============================================================
+       DRAW LOOP
+       ------------------------------------------------------------
+       This is the heart of the application.
+       It runs once per frame (usually ~60 FPS) via requestAnimationFrame.
+       Each frame we:
+       1) Update time-based animation
+       2) Update viewport/projection if needed
+       3) Clear the screen
+       4) Compute planet positions + camera matrices
+       5) Send uniforms to GPU
+       6) Draw Sun, Earth, Moon (same mesh, different transforms/textures)
+       7) Schedule the next frame
+       ============================================================ */
+
+    // Main rendering function called every frame by requestAnimationFrame
+    function draw(timestamp) {
+      const gl = state.gl;
+      const u = state.uniforms;
+
+      /* ----------------------------------------------------------
+         Safety check: mesh / VAO not ready yet
+         ----------------------------------------------------------
+         The mesh is loaded asynchronously (fetch OBJ).
+         If it's not ready, we can't draw anything yet.
+         We just ask for the next frame and try again.
+      ---------------------------------------------------------- */
+      if (!state.mesh || !state.vao) {
+        requestAnimationFrame(draw);
+        return;
+      }
+
+      /* ----------------------------------------------------------
+         1) Update animation state (time, angles, rotations)
+         ----------------------------------------------------------
+         Uses timestamp from requestAnimationFrame to compute dt (delta time).
+         Updates orbit angles and self-rotation only if not paused.
+      ---------------------------------------------------------- */
+      updateTime(timestamp);
+
+      /* ----------------------------------------------------------
+         2) Update viewport / projection (handle resizing + DPR)
+         ----------------------------------------------------------
+         Ensures the WebGL drawing buffer matches the actual displayed size,
+         and updates projection matrix if aspect ratio changed.
+     ---------------------------------------------------------- */
+      updateViewport();
+
+      /* ----------------------------------------------------------
+         3) Use the shader program and set lighting uniforms
+         ----------------------------------------------------------
+         gl.useProgram selects which GPU program is active for drawing.
+         setUniformsLighting updates ambient/diffuse/specular strengths.
+     ---------------------------------------------------------- */
+      gl.useProgram(state.program);
+      setUniformsLighting(gl, u);
+
+      /* ----------------------------------------------------------
+         4) Clear the frame
+         ----------------------------------------------------------
+         - clearColor alpha = 0 => transparent background (space image shows behind)
+         - clear both color + depth buffers
+     ---------------------------------------------------------- */
+      gl.clearColor(0.0, 0.0, 0.0, 0.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      /* ----------------------------------------------------------
+         5) Compute Earth/Moon positions in world space
+         ----------------------------------------------------------
+         Earth orbits the Sun using cos/sin of earthOrbitAngle.
+         Moon orbits around the Earth using its own angle.
+     ---------------------------------------------------------- */
+      const { ex, ey, ez, mx, my, mz } = getEarthMoonPositions();
+
+      /* ----------------------------------------------------------
+         6) Compute camera matrices (center, eye, view matrix)
+         ----------------------------------------------------------
+         - center depends on cameraMode (sun/earth/moon) + pan offset
+         - eye is derived from yaw/pitch/distance (orbit camera)
+         - view matrix is built using makeLookAt(eye, center, up)
+     ---------------------------------------------------------- */
+      const center = getCameraCenter(ex, ey, ez, mx, my, mz);
+      const eye = getEyeFromOrbit(center);
+      const view = makeLookAt(eye, center, [0.0, 1.0, 0.0]);
+
+      /* ----------------------------------------------------------
+         7) Send per-frame shared uniforms to GPU
+         ----------------------------------------------------------
+         Includes:
+         - view matrix
+         - camera position (viewPos) for specular lighting
+         - light position
+         - shadow occluder centers/radii (Earth/Moon)
+     ---------------------------------------------------------- */
+      setSharedFrameUniforms(gl, u, view, eye, ex, ey, ez, mx, my, mz);
+
+      /* ----------------------------------------------------------
+         8) Bind VAO (geometry)
+         ----------------------------------------------------------
+         VAO stores vertex attribute pointers and buffer bindings.
+         Now draw calls will use this sphere mesh.
+     ---------------------------------------------------------- */
+      gl.bindVertexArray(state.vao);
+
+      // ---------------- SUN ----------------
+
+      /* ----------------------------------------------------------
+         objectId tells the fragment shader which object is being drawn:
+         0 = Sun, 1 = Earth, 2 = Moon
+         The shader can switch shading model (Sun is emissive, others are Phong).
+     ---------------------------------------------------------- */
+      gl.uniform1i(u.objectId, 0);
+
+      /* ----------------------------------------------------------
+         Sun model matrix:
+         - rotate around Y for slow self-rotation (visual effect)
+         - scale the sphere to sunScale
+         Note: Sun stays at origin (no translation).
+     ---------------------------------------------------------- */
+      const modelSun = mulMat4(makeRotationY(state.sunRotation), makeScale(CONFIG.sunScale));
+      gl.uniformMatrix4fv(u.model, false, modelSun);
+
+      /* ----------------------------------------------------------
+         baseColor is a tint multiplier applied with the texture color.
+         For the Sun this gives a warm/yellow tone.
+     ---------------------------------------------------------- */
+      gl.uniform3fv(u.baseColor, state.baseColorSun);
+
+      /* ----------------------------------------------------------
+         Bind the Sun texture to texture unit 0 then draw the mesh.
+     ---------------------------------------------------------- */
+      bindTexture0(gl, state.textures.sun);
+      gl.drawArrays(gl.TRIANGLES, 0, state.mesh.vertexCount);
+
+      // ---------------- EARTH ----------------
+
+      gl.uniform1i(u.objectId, 1);
+
+      /* ----------------------------------------------------------
+         Earth model matrix (transformation order matters):
+         translate -> tilt -> self rotate -> scale
+         This means:
+         - the Earth is placed on its orbit position
+         - then tilted (axis inclination)
+         - then rotated around itself (day/night)
+         - then scaled to correct size
+     ---------------------------------------------------------- */
+      const modelEarth = mulMat4(
+        makeTranslation(ex, ey, ez),
+        mulMat4(
+          makeRotationX(degToRad(CONFIG.earthTiltDeg)),
+          mulMat4(makeRotationY(state.earthSelfRotation), makeScale(CONFIG.earthScale))
+        )
+      );
+
+      gl.uniformMatrix4fv(u.model, false, modelEarth);
+
+      /* ----------------------------------------------------------
+         Earth base color can change via modes (C key):
+         - normal blue-ish
+         - green-ish
+         - gray-ish
+     ---------------------------------------------------------- */
+      gl.uniform3fv(u.baseColor, getEarthColor());
+
+      /* ----------------------------------------------------------
+         Bind Earth texture and draw.
+         (Same mesh, different model matrix + texture.)
+     ---------------------------------------------------------- */
+      gl.bindTexture(gl.TEXTURE_2D, state.textures.earth);
+      gl.drawArrays(gl.TRIANGLES, 0, state.mesh.vertexCount);
+
+      // ---------------- MOON ----------------
+
+      gl.uniform1i(u.objectId, 2);
+
+      /* ----------------------------------------------------------
+         Moon model matrix:
+         translate to moon orbit position -> scale
+         (Moon has no tilt or self-rotation here; could be added later.)
+     ---------------------------------------------------------- */
+      const modelMoon = mulMat4(makeTranslation(mx, my, mz), makeScale(CONFIG.moonScale));
+      gl.uniformMatrix4fv(u.model, false, modelMoon);
+
+      /* ----------------------------------------------------------
+         Moon base tint (gray) + texture.
+     ---------------------------------------------------------- */
+      gl.uniform3fv(u.baseColor, state.baseColorMoon);
+
+      gl.bindTexture(gl.TEXTURE_2D, state.textures.moon);
+      gl.drawArrays(gl.TRIANGLES, 0, state.mesh.vertexCount);
+
+      /* ----------------------------------------------------------
+         9) Cleanup (optional but good practice)
+         ----------------------------------------------------------
+         Unbinding VAO helps avoid accidental state leakage
+         if you expand the renderer later.
+     ---------------------------------------------------------- */
+      gl.bindVertexArray(null);
+
+      /* ----------------------------------------------------------
+         10) Update HUD text (not GPU related, just UI)
+     ---------------------------------------------------------- */
+      updateHUD();
+
+      /* ----------------------------------------------------------
+         11) Schedule next frame
+         ----------------------------------------------------------
+         requestAnimationFrame provides smooth animation and gives us a timestamp.
+     ---------------------------------------------------------- */
+      requestAnimationFrame(draw);
+    }
+
+    /* ============================================================
+       MAIN
+       ------------------------------------------------------------
+       This is the entry point (startup sequence) of the whole demo.
+       It sets up WebGL, loads resources, then starts the render loop.
+       ============================================================ */
+
+    // Main startup:
+    // 1) init WebGL + shaders
+    // 2) init uniforms + projection
+    // 3) init textures
+    // 4) init input
+    // 5) load mesh then start the draw loop
+    async function main() {
+
+      // 1) Create the WebGL2 context + compile/link shaders into a GPU program.
+      //    This also enables depth testing and face culling.
+      initWebGLAndProgram();
+
+      // Safety guard:
+      // If WebGL2 is not available, initWebGLAndProgram() shows an alert and
+      // leaves state.gl = null. In that case we stop here to avoid crashes.
+      if (!state.gl) return;
+
+      // 2) Find and store all uniform locations (projection/view/model, lighting, shadow uniforms).
+      //    Also sets initial projection matrix and constant uniforms (light position/color, shininess, etc.).
+      initUniformsAndProjection();
+
+      // 3) Create placeholder textures immediately (so something is visible),
+      //    then asynchronously load real images (sun.jpg / earth.jpg / moon.jpg) and upload them to the GPU.
+      initTextures();
+
+      // 4) Register all user controls:
+      //    - mouse orbit (left drag), pan (right drag), wheel zoom
+      //    - keyboard controls (lighting, time scale, pause, camera modes, reset, help toggle, etc.)
+      initInput();
+
+      // 5) Load the sphere OBJ model asynchronously.
+      //    This fetches the file, parses vertices, creates the GPU buffers,
+      //    builds the VAO (attribute layout), and stores vertexCount.
+      //    We "await" it so we don’t start drawing before geometry exists.
+      await loadSphereMesh("sphere.obj");
+
+      // Start the render loop.
+      // requestAnimationFrame will call draw() with a timestamp and keep running every frame.
+      requestAnimationFrame(draw);
+    }
+
+    // Immediately run the startup function when the script loads.
+    // (This is why the program starts automatically when you open the page.)
+    main();
+
+  </script>
+</body>
+
+</html>
